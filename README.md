@@ -115,6 +115,22 @@ docker build -t ebm3-sterodynamics .
 ## Results
 This module writes a global SLR contribution projection NetCDF file. Optionally, it also writes projections of contribution to local relative sea level.
 
+Ocean-dynamics coefficients are fitted separately for one matching run per
+model, using the requested scenario from 2020 through the last available
+simulation year, independently of the requested projection period. Input time
+coordinates must have CF-compliant units, and calendars are respected when
+provided. At least 19 consecutive scenario years are required. Models without
+matching scenario data are skipped; projections past a model's training period
+extrapolate its fitted response and trigger a warning. This differs from
+fitting SSP126 and SSP585 together for long-term projections.
+
+For each model and output location, local projections use the nearest grid cell
+with finite regression coefficients among the closest cell and its immediate
+neighbors, including diagonals. The search does not extend beyond those cells;
+it can cross land barriers. If no valid cell is found, the module warns and
+samples drawn from that model are NaN for that location. Quantiles omit missing
+samples, so they may represent fewer models.
+
 ## Support 
 Source code is available online at https://github.com/fact-sealevel/ebm3-sterodynamics. This software is open source, available under the MIT license.
 
