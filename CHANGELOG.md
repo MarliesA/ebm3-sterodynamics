@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] 
 
+### Added
+- Added `ebm3-sterodynamics-train` to fit reusable ocean-dynamics coefficient grids from preprocessed CMIP6 data, with configurable inclusive training years and recorded provenance.
+- Added `--oceandynamics-coefficients-file` for supplying pre-trained coefficients to local projections.
 
+### Changed
+- Split ocean-dynamics calibration from projection. Training defaults to 2020–2299 with a 2010 reference year; projection no longer fits models on the fly.
+- Process every scenario group in the climate file independently, rather than selecting one with `--scenario`.
+- Default the projection base year to 2010 and warn when another year is used.
+- Require both local output paths, a location file and an ocean-dynamics coefficient file when requesting local projections.
+
+### Fixed
+- Fixed seeded ocean-dynamics model sampling when the sample count does not exceed the number of models.
+- Removed the incorrect mean subtraction across requested locations, which also mixed metres and millimetres.
+- Fixed container installation permissions for the non-root user.
 
 ## [0.1.2] - 2026-06-29
 

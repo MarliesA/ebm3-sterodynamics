@@ -17,7 +17,8 @@ dependencies = [
 ]
 
 [project.scripts]
-ebm3-sterodynamics = "ebm3_sterodynamics:cli.main"
+ebm3-sterodynamics = "ebm3_sterodynamics.cli:main"
+ebm3-sterodynamics-train = "ebm3_sterodynamics.training:main"
 
 [build-system]
 requires = ["uv_build>=0.8.11,<0.9.0"]

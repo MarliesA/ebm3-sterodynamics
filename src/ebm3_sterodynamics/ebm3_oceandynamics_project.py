@@ -1,919 +1,141 @@
-# Sterodynamics projections for PROTECT
-# Victor Malagon Santos, 17.06.2024
+"""Project local sterodynamic sea level using pre-trained CMIP6 patterns."""
+
+import time
 
 import numpy as np
-import os
-import pandas as pd
-from ebm3_sterodynamics import energy_balance_model as ebm3
-import csv
 import xarray as xr
-from sklearn import linear_model
-import re
-import time
-# import netCDF4
-# import h5py
-# import scipy
-# import pickle
 
-"""
-Created on Fri Jun  7 11:24:19 2024
-
-For any model you have up tp 2300, you want a set of scaling coefficients 
-for ssp126 and ssp585, as those thwo a typically the ones available up to 2300.
-Those scenarios are used to get a pattern of regression coefficient used for
-SSP interpolation and probabilistic projections using FAIR.
-
-@author: vmalagonsantos
-"""
+from ebm3_sterodynamics.training import LAYERS, TRAINING_BASEYEAR
 
 
-# functions
-def fetch_erfs_from_rcmip(path, scenarios):
-    """
-    function to read scenario-dependent ERF from RCMIP csv
-
-    Input parameters:
-    path        = path to RCMIP csv
-    scenarios   = desired ssp's
-
-    Output: Adds results of extreme sea-level analysis for all stations to the
-    station data dictionary.
-
-    erfs        = effective radiative forcing per scenario and year
-    erfyears    = corresponding years (1750-2500)
-    """
-
-    erfyears = np.arange(1750, 2501)
-    ssp_idx = {
-        "ssp119": 212,
-        "ssp126": 231,
-        "ssp245": 308,
-        "ssp370": 59,
-        "ssp585": 404,
-    }  # location in table
-
-    with open(path) as csv_file:
-        csv_reader = csv.reader(csv_file)
-        rows = list(csv_reader)
-
-    erfs = np.empty((len(scenarios), len(erfyears)))
-
-    for s, scen in enumerate(scenarios):
-        try:
-            erfs[s, :] = rows[ssp_idx[scen]][7:]
-        except KeyError:
-            raise KeyError(f"Scenario '{scen}' not found in ssp_idx lookup table")
-        except IndexError:
-            raise IndexError(
-                f"Row index {ssp_idx[scen]} out of range for scenario '{scen}' "
-                f"(CSV has {len(rows)} rows)"
-            )
-        except ValueError as e:
-            raise ValueError(f"Could not assign ERF data for scenario '{scen}': {e}")
-
-    return erfs, erfyears
-
-
-def angd(lat0, lon0, qlat, qlon):
-
-    # Convert the input from degrees to radians
-    (lat0, lon0) = np.radians((lat0, lon0))
-    (qlat, qlon) = np.radians((qlat, qlon))
-
-    # Calculate the angle between the vectors
-    temp = np.arctan2(
-        np.sqrt(
-            (np.cos(qlat) * np.sin(qlon - lon0)) ** 2
-            + (
-                np.cos(lat0) * np.sin(qlat)
-                - np.sin(lat0) * np.cos(qlat) * np.cos(qlon - lon0)
-            )
-            ** 2
-        ),
-        (
-            np.sin(lat0) * np.sin(qlat)
-            + np.cos(lat0) * np.cos(qlat) * np.cos(qlon - lon0)
-        ),
-    )
-
-    # Convert the results from radians to degrees and return
-    return np.degrees(temp)
-
-
-def NearestPoint(qlat, qlon, lats, lons, tol=None):
-
-    # Get the distance between the query point and all the possible points
-    dist = angd(lats, lons, qlat, qlon)
-
-    # Which is the closest point
-    nearest_idx = np.argmin(dist)
-
-    # Is the point within the tolerance?
-    if isinstance(tol, (int, float)):
-        if dist[nearest_idx] > tol:
-            return None
-
-    return nearest_idx
-
-
-def NearestPoints(qlats, qlons, lats, lons, tol):
-
-    if len(qlats) != len(qlons):
-        raise Exception(
-            "Query lats ({}) and lons ({}) differ in length".format(
-                len(qlats), len(qlons)
-            )
-        )
-
-    idx = map(
-        lambda qlat, qlon: NearestPoint(qlat, qlon, lats, lons, tol), qlats, qlons
-    )
-
-    return list(idx)
-
-
-def ReadLocationFile(location_file):
-
-    # Initialize variables to hold data and site information
-    names = []
-    ids = []
-    lats = []
-    lons = []
-
-    # Compile the regex for finding commented lines
-    comment_regex = re.compile(r"^#")
-
-    # Open the rate file
-    with open(location_file, "r") as f:
-        # Loop over the lines of the file
-        for line in f:
-            # Skip commented lines
-            if re.search(comment_regex, line):
+def read_locations(path):
+    names, ids, lats, lons = [], [], [], []
+    with open(path) as stream:
+        for line in stream:
+            if not line.strip() or line.lstrip().startswith("#"):
                 continue
-
-            # Split the line into components
-            (this_name, this_id, this_lat, this_lon) = line.split("\t")
-
-            # Store the information
-            names.append(this_name)
-            ids.append(int(this_id))
-            lats.append(float(this_lat))
-            lons.append(float(this_lon))
-
-    # Cast everything as numpy arrays
-    names = np.array(names)
-    ids = np.array(ids)
-    lats = np.array(lats)
-    lons = np.array(lons)
-
-    # Return variables
-    return (names, ids, lats, lons)
+            name, identifier, lat, lon = line.strip().split("\t")
+            names.append(name)
+            ids.append(int(identifier))
+            lats.append(float(lat))
+            lons.append(float(lon))
+    if not ids:
+        raise ValueError(f"No locations found in {path}")
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"Duplicate location IDs in {path}")
+    if not np.isfinite(lats).all() or not np.isfinite(lons).all():
+        raise ValueError(f"Non-finite location coordinates in {path}")
+    if np.any(np.abs(lats) > 90):
+        raise ValueError(f"Location latitude outside [-90, 90] in {path}")
+    return np.asarray(ids), np.asarray(lats), np.asarray(lons)
 
 
-# Smooth ZOS and ZOSTOGA over 19 year smoothing window
-def nanSmooth(x, w=19):
-    idx = np.flatnonzero(~np.isnan(x))
-    temp = x
-    if len(idx) > 0:
-        temp[idx] = Smooth(x[idx], w)
-    return temp
+def load_coefficients(path):
+    with xr.open_dataset(path) as source:
+        ds = source.load()
+    if "coefficients" not in ds:
+        raise ValueError("Coefficient file must contain 'coefficients'")
+    coef = ds["coefficients"]
+    if coef.dims != ("model", "layer", "lat", "lon"):
+        raise ValueError("Coefficient dimensions must be model, layer, lat, lon")
+    if list(coef.layer.values) != list(LAYERS) or coef.sizes["model"] == 0:
+        raise ValueError("Coefficient file must contain models and all three layers")
+    if coef.sizes["lat"] == 0 or coef.sizes["lon"] == 0:
+        raise ValueError("Coefficient grid must not be empty")
+    if len(np.unique(coef.model.values)) != coef.sizes["model"]:
+        raise ValueError("Coefficient model identifiers must be unique")
+    if not np.isfinite(coef.lat).all() or not np.isfinite(coef.lon).all():
+        raise ValueError("Coefficient grid contains non-finite coordinates")
+    if np.isinf(coef.values).any():
+        raise ValueError("Coefficient file contains infinite values")
+    if ds.attrs.get("training_baseyear") != TRAINING_BASEYEAR:
+        raise ValueError(
+            f"Coefficient file must use training base year {TRAINING_BASEYEAR}"
+        )
+    return coef
 
 
-def Smooth(x, w=19):
-    out0 = np.convolve(x, np.ones(w, dtype="double"), "valid") / w
-    r = np.arange(1, w - 1, 2, dtype="double")
-    start = np.cumsum(x[: w - 1])[::2] / r
-    stop = (np.cumsum(x[:-w:-1])[::2] / r)[::-1]
-    y = np.concatenate((start, out0, stop))
-    return y
+def nearest_points(site_lats, site_lons, latitudes, longitudes):
+    grid_lon, grid_lat = np.meshgrid(longitudes, latitudes)
+    grid_lat = np.deg2rad(grid_lat.ravel())
+    grid_lon = np.deg2rad(grid_lon.ravel())
+    result = []
+    for lat, lon in zip(np.deg2rad(site_lats), np.deg2rad(site_lons)):
+        cos_distance = np.sin(lat) * np.sin(grid_lat) + np.cos(lat) * np.cos(
+            grid_lat
+        ) * np.cos(lon - grid_lon)
+        result.append(np.argmax(cos_distance))
+    return np.asarray(result)
 
 
-def ebm3_oceandynamics_postprocess(
+def project_oceandynamics(
+    climate,
+    thermal,
+    coefficients,
+    locations,
     scenario,
-    pipeline_id,
     nsamps,
     seed,
-    pyear_start,
-    pyear_end,
-    pyear_step,
-    locationfile,
+    projection_years,
     baseyear,
-    climate_data_file,
-    rfmip,
-    params,
-    zosdir,
-    global_sl_out_file,
-    local_rsl_out_file,
-    local_rsl_quantile_out_file,
+    pipeline_id,
 ):
-
-    if pyear_end < 2151:
-        ryear_end = 2100
-    elif pyear_end > 2300:
-        ryear_end = 2300
-    else:
-        ryear_end = pyear_end
-
-    targyears = np.arange(pyear_start, ryear_end)  # for regression
-    projyears = np.arange(pyear_start, pyear_end + 1, pyear_step)
-
-    (_, site_ids, site_lats, site_lons) = ReadLocationFile(locationfile)
-
-    # get temperature from FaIR simulations: INPUT FROM CLIMATE STEP. We need both gsat and oceantemp
-    cf = xr.open_dataset(
-        climate_data_file,
-        group=scenario,
-        engine="netcdf4",
+    ids, lats, lons = locations
+    grid_indices = nearest_points(
+        lats, lons, coefficients.lat.values, coefficients.lon.values
     )
-    gsat = cf["surface_temperature"].sel(years=projyears) - cf[
-        "surface_temperature"
-    ].sel(years=np.arange(baseyear - 9, baseyear + 10)).mean(dim="years")
-    otemp = cf["deep_ocean_temperature"].sel(years=projyears) - cf[
-        "deep_ocean_temperature"
-    ].sel(years=np.arange(baseyear - 9, baseyear + 10)).mean(dim="years")
-
-    # INPUT temperature file from ebm3 global
-    # gte_file = f'{pipeline_id}_globalsl.nc'
-    gte_file = global_sl_out_file
-
-    # INPUT get models and parameters
-    paramdir = params
-
-    # forcing for ebm
-    scenarios = [
-        "ssp126",
-        "ssp585",
-    ]  # NOT INPUT, these two are needed for SSP interpolation in 2300 projections
-    rfmipfile = rfmip  # path # RFMIP FILE IS INPUT, NEW DATA
-    erfs, erfyears = fetch_erfs_from_rcmip(rfmipfile, scenarios)  # get ERF timeseries
-
-    ebm_param = pd.read_csv(paramdir)
-
-    # find available zos simulations - ignoring hidden files
-    model_has_zos = [f for f in os.listdir(zosdir) if not f.startswith(".")]
-
-    ## FITTING
-    slopes = []
-    # intercept = []
-
-    # if projections are below 2150, look for 2100 zos simulations available for requested SSP, run ebm adn estimate slopes
-    if pyear_end < 2151:  #        # keep those up to 2300 or 2500
-        for m, model in enumerate(model_has_zos):
-            ssp1_file = []
-            hist_file = []
-            # model = 'ACCESS-ESM1-5'
-
-            # find matching ebm parameters to model
-            # df['company_name'].eq('ABC').any()
-            model_param = ebm_param[ebm_param["model"].eq(model)]
-            modeldir = zosdir + model
-
-            zos_runs2_2100 = [
-                f for f in os.listdir(modeldir) if scenario in f
-            ]  # regex would be better here
-            if not zos_runs2_2100:
-                print(" ")
-                print(
-                    scenario + " scenario not found in model " + model + ". Moving on."
-                )
-                continue
-            print(" ")
-            print("Estimating regression parameters for model: " + model)
-
-            # get variants for 2100 simulation
-
-            for v, filename in enumerate(zos_runs2_2100):
-                variant = [f for f in re.split("_", filename) if f.startswith("r")][0]
-                # get EBM parameters for both model and variant
-                model_var_param = model_param[model_param["run"].str.contains(variant)]
-                if not model_var_param.empty:  # if not empty, check if that variant is availble for both hist and ssps
-                    # get zos, historical + ssp
-                    hist_file = [
-                        f for f in os.listdir(modeldir) if "hist" in f and variant in f
-                    ]
-                    ssp_file = [
-                        f
-                        for f in os.listdir(modeldir)
-                        if scenario in f and variant in f
-                    ]
-                if (
-                    hist_file and ssp_file
-                ):  # if there is zos sims for hist and ssps and ebm parameters, continue with emulation
-                    break
-            if model_var_param.empty:
-                print("No EBM parameters found for model " + model)
-                continue
-
-            # get model parameters
-            c1 = np.array(model_var_param.get("C1"))
-            c2 = np.array(model_var_param.get("C2"))
-            c3 = np.array(model_var_param.get("C3"))
-            k1 = np.array(model_var_param.get("kappa1"))
-            k2 = np.array(model_var_param.get("kappa2"))
-            k3 = np.array(model_var_param.get("kappa3"))
-            e = np.array(model_var_param.get("epsilon"))
-            f4 = np.array(model_var_param.get("F_4xCO2"))
-            se = np.array(model_var_param.get("sigma_eta"))
-            sx = np.array(model_var_param.get("sigma_xi"))
-            gamma = np.array(model_var_param.get("gamma"))
-            # nit = np.array(model_var_param.get("nit"))
-
-            # get forcing
-            erfs, erfyears = fetch_erfs_from_rcmip(
-                rfmipfile, [scenario]
-            )  # get ERF timeseries
-
-            # Model setup 3lm
-            ebm_obj = ebm3.EnergyBalanceModel(
-                ocean_heat_capacity=[c1[0], c2[0], c3[0]],
-                ocean_heat_transfer=[
-                    k1[0],
-                    k2[0],
-                    k3[0],
-                ],  ## change this placeholder value
-                deep_ocean_efficacy=e[0],
-                forcing_4co2=f4[0],
-                stochastic_run=False,
-                sigma_eta=se[0],
-                sigma_xi=sx[0],
-                gamma_autocorrelation=gamma[0],
-                seed=None,
-                timestep=1,
-                n_timesteps=2500 - 1750,
-            )
-
-            # Run model for different scenarios
-            ebm_obj.add_forcing(erfs[0, :], erfyears)
-            ebm_obj.run()
-            temp3 = ebm_obj.temperature
-
-            attrs = {
-                "description": "surface and deep temperature obtained by EBM-3LM",
-                "contact": "Victor Malagon Santos, victor.malagon.santos@nioz.nl",
-            }
-
-            temp3_xr = xr.Dataset(
-                {"temperature": (["years", "layers"], temp3)},
-                coords={"layers": ["surface", "inter", "deep"], "years": erfyears},
-                attrs=attrs,
-            )
-
-            # reference to base year
-            temp3_xr = temp3_xr - temp3_xr.sel(years=baseyear)
-            # .sel(years=np.arange(baseyear-9,baseyear+10)).mean(dim='years')
-
-            try:
-                hist_xr = xr.open_dataset(
-                    modeldir + "/" + hist_file[0], decode_times=False
-                )
-                ssp_xr = xr.open_dataset(
-                    modeldir + "/" + ssp_file[0], decode_times=False
-                )
-            except:
-                print("Model misses either historical or ssp simulation. Moving on")
-                continue
-
-            if ssp_xr["time"][0].values != 60280.5:
-                ssp_xr.coords["time"] = (ssp_xr["time"] + 60280.5).astype("float")
-
-            # cocatenate
-            zos = xr.concat([hist_xr, ssp_xr], dim="time")
-
-            # % create new coordinates for year
-            zos.coords["years"] = ((zos["time"] // 365.25) + 1850).astype(
-                "int"
-            )  # REMOVE HARDCODED STARTING YEAR
-
-            # Calculate annual means
-            zos_am = zos.groupby("years").mean(dim="time")
-            zos_am = zos_am.where(
-                zos_am["zos"] < 99999
-            )  # replace land values with nans
-
-            # reference zos
-            # baseyear_idx = np.flatnonzero(datayears == baseyear)
-            # S = np.apply_along_axis(lambda z, idx: z - z[idx], axis=0, arr=sZOS, idx=baseyear_idx)
-            try:
-                zos_am = zos_am.sel(years=targyears) - zos_am.sel(years=baseyear)
-            except:
-                print("Model has inconsistent time. Moving on")
-                continue
-
-            # % fitting stage
-            nlon = len(zos_am["lon"])
-            nlat = len(zos_am["lat"])
-
-            # get temperature for desired scenario
-            Ts = np.array(
-                temp3_xr["temperature"].sel(years=targyears).sel(layers="surface")
-            )
-            Ti = np.array(
-                temp3_xr["temperature"].sel(years=targyears).sel(layers="inter")
-            )
-            Td = np.array(
-                temp3_xr["temperature"].sel(years=targyears).sel(layers="deep")
-            )
-
-            zos = np.array(zos_am["zos"].sel(years=targyears))
-
-            slope = np.zeros((3, nlat, nlon))
-            slope[:] = np.nan
-            smoothwin = 19
-
-            reg = linear_model.LinearRegression()
-            # for i in tqdm(range(nlat)):
-            #     sleep(3)
-            for i in range(nlat):
-                for j in range(nlon):
-                    y = np.array(
-                        Smooth(zos[:, i, j], w=smoothwin)
-                    )  # reducing varability
-                    x1 = Ts.flatten()
-                    x2 = Ti.flatten()
-                    x3 = Td.flatten()
-                    x = np.transpose((x1, x2, x3))
-
-                    try:
-                        reg.fit(x, y)
-                        slope[0, i, j] = reg.coef_[0]  # slope coefficient of T surface
-                        slope[1, i, j] = reg.coef_[1]  # slope coefficient of T inter
-                        slope[2, i, j] = reg.coef_[2]  # slope coefficient of T deep
-                        # intercept[m,i,j] = reg.intercept_
-
-                    except ValueError:
-                        slope[0, i, j] = np.nan
-                        slope[1, i, j] = np.nan
-                        slope[2, i, j] = np.nan
-                        # intercept[m,i,j] = np.nan
-
-            slopes.append(
-                slope
-            )  # MAYBE SAVE TO A PICKLE, TO BE PROVIDED IN THE NEXT TASK?
-
-    # if projections are above 2150, look for 2300 zos simulations available for SSP126 and SSP585, run ebm, estimate slopes, and emulate requested scenario
-    if pyear_end >= 2151:
-        for m, model in enumerate(model_has_zos):
-            # find matching ebm parameters to model
-            model_param = ebm_param[ebm_param["model"].str.contains(model)]
-            modeldir = zosdir + model
-
-            # keep those up to 2300 or 2500
-            zos_runs2_2300 = [
-                f for f in os.listdir(modeldir) if "2300" in f or "2500" in f
-            ]  # regex would be better here
-            if not zos_runs2_2300:
-                print(" ")
-                print(
-                    "Model "
-                    + model
-                    + " only runs to 2100. Skipping and looking for longer simulations"
-                )
-                continue
-            print(" ")
-            print("Estimating parameters for model: " + model)
-
-            for v, filename in enumerate(zos_runs2_2300):
-                ssp1_file = []
-                ssp5_file = []
-                hist_file = []
-
-                variant = [f for f in re.split("_", filename) if f.startswith("r")][0]
-
-                # get EBM parameters for both model and variant
-                model_var_param = model_param[model_param["run"].str.contains(variant)]
-                if not model_var_param.empty:  # if not empty, check if that variant is availble for both hist and ssps
-                    # get zos, historical + ssp
-                    hist_file = [
-                        f for f in os.listdir(modeldir) if "hist" in f and variant in f
-                    ]
-                    ssp1_file = [
-                        f
-                        for f in os.listdir(modeldir)
-                        if "ssp126" in f and variant in f
-                    ]
-                    ssp5_file = [
-                        f
-                        for f in os.listdir(modeldir)
-                        if "ssp585" in f and variant in f
-                    ]
-                if (
-                    hist_file and ssp1_file and ssp5_file
-                ):  # if there is zos sims for hist and ssps and ebm parameters, continue with emulation
-                    break
-
-            # define EBM parameters
-            c1 = np.array(model_var_param.get("C1"))
-            c2 = np.array(model_var_param.get("C2"))
-            c3 = np.array(model_var_param.get("C3"))
-            k1 = np.array(model_var_param.get("kappa1"))
-            k2 = np.array(model_var_param.get("kappa2"))
-            k3 = np.array(model_var_param.get("kappa3"))
-            e = np.array(model_var_param.get("epsilon"))
-            f4 = np.array(model_var_param.get("F_4xCO2"))
-            se = np.array(model_var_param.get("sigma_eta"))
-            sx = np.array(model_var_param.get("sigma_xi"))
-            gamma = np.array(model_var_param.get("gamma"))
-            nit = np.array(model_var_param.get("nit"))
-
-            scenarios = [
-                "ssp126",
-                "ssp585",
-            ]  # NOT INPUT, these two are needed for SSP interpolation in 2300 projections
-            erfs, erfyears = fetch_erfs_from_rcmip(
-                rfmipfile, scenarios
-            )  # get ERF timeseries
-
-            temp3 = np.empty((len(erfyears), 3, len(scenarios)))
-
-            for s, scen in enumerate(scenarios):
-                # Model setup 3lm
-                ebm_obj = ebm3.EnergyBalanceModel(
-                    ocean_heat_capacity=[c1[0], c2[0], c3[0]],
-                    ocean_heat_transfer=[
-                        k1[0],
-                        k2[0],
-                        k3[0],
-                    ],  ## change this placeholder value
-                    deep_ocean_efficacy=e[0],
-                    forcing_4co2=f4[0],
-                    stochastic_run=False,
-                    sigma_eta=se[0],
-                    sigma_xi=sx[0],
-                    gamma_autocorrelation=gamma[0],
-                    seed=None,
-                    timestep=1,
-                    n_timesteps=2500 - 1750,
-                )
-
-                # Run model for different scenarios
-                ebm_obj.add_forcing(erfs[s, :], erfyears)
-                ebm_obj.run()
-                temp3[:, :, s] = ebm_obj.temperature
-
-            attrs = {
-                "description": "surface and deep temperature obtained by EBM-3LM",
-                "contact": "Victor Malagon Santos, victor.malagon.santos@nioz.nl",
-            }
-
-            temp3_xr = xr.Dataset(
-                {"temperature": (["years", "layers", "scenarios"], temp3)},
-                coords={
-                    "layers": ["surface", "inter", "deep"],
-                    "years": erfyears,
-                    "scenarios": scenarios,
-                },
-                attrs=attrs,
-            )
-
-            # reference to base year
-            temp3_xr = temp3_xr - temp3_xr.sel(years=baseyear)
-            # .sel(years=np.arange(baseyear-9,baseyear+10)).mean(dim='years')
-
-            try:
-                hist_xr = xr.open_dataset(
-                    modeldir + "/" + hist_file[0], decode_times=False
-                )
-                ssp1_xr = xr.open_dataset(
-                    modeldir + "/" + ssp1_file[0], decode_times=False
-                )
-                ssp5_xr = xr.open_dataset(
-                    modeldir + "/" + ssp5_file[0], decode_times=False
-                )
-            except:
-                print(
-                    "Model misses one of the scenarios used for emulation. Moving on."
-                )
-                continue
-
-            # some models' time is references to 2015 instead of 1850
-            if ssp1_xr["time"][0].values != 60280.5:
-                ssp1_xr.coords["time"] = (ssp1_xr["time"] + 60280.5).astype("float")
-                ssp5_xr.coords["time"] = (ssp5_xr["time"] + 60280.5).astype("float")
-
-            # cocatenate
-            zos1 = xr.concat([hist_xr, ssp1_xr], dim="time")
-            zos5 = xr.concat([hist_xr, ssp5_xr], dim="time")
-
-            # % create new coordinates for year
-            zos1.coords["years"] = ((zos1["time"] // 365.25) + 1850).astype(
-                "int"
-            )  # REMOVE HARDCODED STARTING YEAR
-            zos5.coords["years"] = ((zos5["time"] // 365.25) + 1850).astype(
-                "int"
-            )  # REMOVE HARDCODED STARTING YEAR
-
-            # Calculate annual means
-            zos1_am = zos1.groupby("years").mean(dim="time")
-            zos1_am = zos1_am.where(
-                zos1_am["zos"] < 99999
-            )  # replace land values with nans
-            zos5_am = zos5.groupby("years").mean(dim="time")
-            zos5_am = zos5_am.where(
-                zos5_am["zos"] < 99999
-            )  # replace land values with nans
-
-            # reference zos
-            # baseyear_idx = np.flatnonzero(datayears == baseyear)
-            # S = np.apply_along_axis(lambda z, idx: z - z[idx], axis=0, arr=sZOS, idx=baseyear_idx)
-            zos1_am = zos1_am.sel(years=targyears) - zos1_am.sel(years=baseyear)
-            zos5_am = zos5_am.sel(years=targyears) - zos5_am.sel(years=baseyear)
-
-            # % fitting stage
-            nlon = len(zos1_am["lon"])
-            nlat = len(zos1_am["lat"])
-
-            Ts = xr.concat(
-                (
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp126"])
-                    .sel(layers="surface")
-                    .drop_vars("scenarios"),
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp585"])
-                    .sel(layers="surface")
-                    .drop_vars("scenarios"),
-                ),
-                dim="years",
-            )
-
-            Ti = xr.concat(
-                (
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp126"])
-                    .sel(layers="inter")
-                    .drop_vars("scenarios"),
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp585"])
-                    .sel(layers="inter")
-                    .drop_vars("scenarios"),
-                ),
-                dim="years",
-            )
-
-            Td = xr.concat(
-                (
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp126"])
-                    .sel(layers="deep")
-                    .drop_vars("scenarios"),
-                    temp3_xr.sel(years=targyears)
-                    .sel(scenarios=["ssp585"])
-                    .sel(layers="deep")
-                    .drop_vars("scenarios"),
-                ),
-                dim="years",
-            )
-
-            zos1 = np.array(zos1_am["zos"].sel(years=targyears))
-            zos5 = np.array(zos5_am["zos"].sel(years=targyears))
-
-            slope = np.zeros((3, nlat, nlon))
-            slope[:] = np.nan
-            smoothwin = 19
-
-            reg = linear_model.LinearRegression()
-            # for i in tqdm(range(nlat)):
-            #     sleep(3)
-            for i in range(nlat):
-                for j in range(nlon):
-                    y = np.concatenate(
-                        (
-                            Smooth(zos1[:, i, j], w=smoothwin),
-                            Smooth(zos5[:, i, j], w=smoothwin),
-                        )
-                    )  # reducing varability
-                    x1 = np.array(Ts["temperature"][:]).flatten()
-                    x2 = np.array(Ti["temperature"][:]).flatten()
-                    x3 = np.array(Td["temperature"][:]).flatten()
-                    x = np.transpose(np.stack((x1, x2, x3)))
-
-                    try:
-                        reg.fit(x, y)
-                        slope[0, i, j] = reg.coef_[0]  # slope coefficient of T surface
-                        slope[1, i, j] = reg.coef_[1]  # slope coefficient of T inter
-                        slope[2, i, j] = reg.coef_[2]  # slope coefficient of T deep
-                        # intercept[m,i,j] = reg.intercept_
-
-                    except ValueError:
-                        slope[0, i, j] = np.nan
-                        slope[1, i, j] = np.nan
-                        slope[2, i, j] = np.nan
-                        # intercept[m,i,j] = np.nan
-
-            slopes.append(
-                slope
-            )  # MAYBE SAVE TO A PICKLE, TO BE PROVIDED IN THE NEXT TASK?
-
-    lons, lats = np.meshgrid(hist_xr["lon"], hist_xr["lat"])
-    lats = lats.flatten()
-    lons = lons.flatten()
-
-    site_ids_map = np.array(NearestPoints(site_lats, site_lons, lats, lons, tol=None))
-
-    # # remove outliers
-    # slopes_sum = np.empty((len(slopes), len(lats)))
-    # # slopes_sum = np.array([np.sum(s,0).flatten() for s in slopes])
-    # slopes_sum = np.array([s[0,:,:].flatten() for s in slopes])
-    # slopes_sum_std = np.std(slopes_sum,0)
-    # [ev, ef] = np.unique(np.where(slopes_sum > slopes_sum_std * 3 )[0], return_counts = True)
-    # mi = [i for i,v in enumerate(ef) if v > 1000]
-    # slopes = [sl for s, sl in enumerate(slopes) if not s in mi ]
-
-    # nsamps
-    samples = np.array(gsat["samples"])
-
-    # RESAMPLE SLOPE PARAMETERS
-    nsims = len(slopes)
-
+    nmodels = coefficients.sizes["model"]
     rng = np.random.default_rng(seed)
-    if nsamps > nsims:
-        run_idx = np.arange(nsims)
-        sample_idx = rng.choice(nsims, nsamps, nsamps > nsims)
-    else:
-        run_idx = rng.choice(nsims, nsamps, nsamps > nsims)
-        sample_idx = np.arange(nsamps)
-
-    ## resample slopes
-    slopes_resampled = [slopes[i] for i in sample_idx]
-
-    dsl = np.empty((nsamps, len(projyears), len(site_ids)))
-    dsl[:] = np.nan
-
-    for sample in samples:
-        slope = slopes_resampled[sample]
-        # print(sample)
-
-        # prepare slopes
-        slope_s = slope[0, :, :].flatten()
-        slope_s = np.array([slope_s[x] for x in site_ids_map])
-
-        slope_i = slope[1, :, :].flatten()
-        slope_i = np.array([slope_i[x] for x in site_ids_map])
-
-        slope_d = slope[2, :, :].flatten()
-        slope_d = np.array([slope_d[x] for x in site_ids_map])
-
-        # obtain fair temepratures
-        Tfs = np.array(gsat.sel(samples=sample))  # surface temperature from fair
-        Tfi = np.array(
-            otemp.sel(layers=1).sel(samples=sample)
-        )  # intermediate temperature from fair
-        Tfd = np.array(
-            otemp.sel(layers=2).sel(samples=sample)
-        )  # deep temperature from fair
-
-        # % project
-        dsl[sample, :, :] = (
-            np.multiply.outer(Tfs, slope_s)
-            + np.multiply.outer(Tfi, slope_i)
-            + np.multiply.outer(Tfd, slope_d)
-        )
-
-        # dsl = np.multiply.outer(Tfs, slope_s) + np.multiply.outer(Tfi, slope_i) + np.multiply.outer(Tfd, slope_d)
-
-    ncvar_attributes = {"description": "Dynamic Sea Level"}
-
-    nc_missing_value = np.nan
-    # Generate the output xarray
-    dsl_xr = xr.Dataset(
-        {
-            "sea_level_change": (
-                ("samples", "years", "locations"),
-                dsl,
-                {"units": "mm", "missing_value": nc_missing_value},
-            ),
-            "lat": (("locations"), site_lats),
-            "lon": (("locations"), site_lons),
-        },
-        coords={
-            "years": projyears,
-            "locations": site_ids,
-            "samples": np.arange(nsamps),
-        },
-        attrs=ncvar_attributes,
+    model_indices = rng.choice(nmodels, nsamps, replace=nsamps > nmodels)
+    patterns = coefficients.values.reshape(nmodels, 3, -1)[model_indices][
+        :, :, grid_indices
+    ]
+    reference_years = np.arange(baseyear - 9, baseyear + 10)
+    surface = climate.surface_temperature.isel(samples=slice(0, nsamps))
+    deep = climate.deep_ocean_temperature.isel(samples=slice(0, nsamps))
+    surface = surface.sel(years=projection_years) - surface.sel(
+        years=reference_years
+    ).mean("years")
+    deep = deep.sel(years=projection_years) - deep.sel(years=reference_years).mean(
+        "years"
     )
-
-    # make sure projections have 0 mean. This weighted average only works for regular grids.
-    # Must be edited to accomodate other grids if zos is not in 1x1.
-
-    weights = np.cos(np.deg2rad(dsl_xr.lat))
-    weights.name = "weights"
-
-    dsl_xr_weighted = dsl_xr.weighted(weights)
-    # dsl_xr_weighted
-    weighted_mean = dsl_xr_weighted.mean(("locations"))
-
-    # Appply 0mean correction to dsl, and add GTE to get sterodynamics
-
-    gte = xr.open_dataset(gte_file)
-
-    gte = gte["sea_level_change"].values[:, :, 0]
-    sdsl = (
-        dsl * 1000
-        - np.repeat(
-            np.array(weighted_mean["sea_level_change"])[:, :, np.newaxis],
-            len(site_ids),
-            axis=2,
-        )
-        + np.repeat(gte[0:nsamps, :, np.newaxis], len(site_ids), axis=2)
+    temperatures = np.stack(
+        [
+            surface.transpose("samples", "years").values,
+            deep.isel(layers=0).transpose("samples", "years").values,
+            deep.isel(layers=1).transpose("samples", "years").values,
+        ],
+        axis=2,
     )
-
-    ncvar_attributes = {
-        "description": "Local SLR contributions from thermal expansion and dynamic sea-level using EBM3",
-        "history": "Created " + time.ctime(time.time()),
-        "source": "SLR Framework: PROTECT 2300",
-        "scenario": scenario,  # change to scenario later
-        "baseyear": baseyear,
-    }
-
-    nc_missing_value = np.nan
-    # Generate the output xarray
-    local_out = xr.Dataset(
+    dsl_mm = np.einsum("syl,slp->syp", temperatures, patterns) * 1000
+    thermal_mm = thermal.sea_level_change.isel(locations=0).values
+    sdsl = dsl_mm + thermal_mm[:, :, None]
+    result = xr.Dataset(
         {
             "sea_level_change": (
                 ("samples", "years", "locations"),
                 sdsl,
-                {"units": "mm", "missing_value": nc_missing_value},
+                {
+                    "units": "mm",
+                    "description": "Thermal expansion plus dynamic sea level",
+                },
             ),
-            "lat": (("locations"), site_lats),
-            "lon": (("locations"), site_lons),
+            "lat": ("locations", lats),
+            "lon": ("locations", lons),
         },
         coords={
-            "years": projyears,
-            "locations": site_ids,
-            "samples": np.arange(nsamps),
+            "samples": surface.samples.values,
+            "years": projection_years,
+            "locations": ids,
         },
-        attrs=ncvar_attributes,
-    )
-    # Write these samples to a temporary netcdf file
-    # local_out.to_netcdf("{0}_localsl.nc".format(pipeline_id), encoding={"sea_level_change": {"dtype": "f4", "zlib": True, "complevel":4, "_FillValue": nc_missing_value}})
-    local_out.to_netcdf(
-        local_rsl_out_file,
-        encoding={
-            "sea_level_change": {
-                "dtype": "f4",
-                "zlib": True,
-                "complevel": 4,
-                "_FillValue": nc_missing_value,
-            }
+        attrs={
+            "description": "Local thermal expansion and dynamic sea level using EBM3",
+            "history": "Created " + time.ctime(),
+            "source": f"FACTS: {pipeline_id}",
+            "scenario": scenario,
+            "baseyear": baseyear,
         },
     )
-    local_outq = local_out.quantile(
+    return result, result.quantile(
         [0.01, 0.05, 0.17, 0.50, 0.83, 0.95, 0.99], dim="samples"
     )
-    local_outq.to_netcdf(
-        local_rsl_quantile_out_file,
-        encoding={
-            "sea_level_change": {
-                "dtype": "f4",
-                "zlib": True,
-                "complevel": 4,
-                "_FillValue": nc_missing_value,
-            }
-        },
-    )
-
-
-def ebm3_oceandynamics_project_fn(
-    scenario,
-    nsamps,
-    seed,
-    pyear_start,
-    pyear_end,
-    pyear_step,
-    baseyear,
-    location_file,
-    pipeline_id,
-    climate_data_file,
-    rfmip,
-    params,
-    zosdir,
-    global_sl_out_file,
-    lslr_out_file,
-    lslr_quantile_out_file,
-):
-
-    if lslr_out_file is not None and lslr_quantile_out_file is not None:
-        print("Local output files provided, running fingerprinting.")
-        ebm3_oceandynamics_postprocess(
-            scenario,
-            pipeline_id,
-            nsamps,
-            seed,
-            pyear_start,
-            pyear_end,
-            pyear_step,
-            location_file,
-            baseyear,
-            climate_data_file,
-            rfmip,
-            params,
-            zosdir,
-            global_sl_out_file=global_sl_out_file,
-            local_rsl_out_file=lslr_out_file,
-            local_rsl_quantile_out_file=lslr_quantile_out_file,
-        )
-    else:
-        print(
-            "Local output files not provided, skipping post-processing and only running global projections."
-        )
