@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug ebm3-sterodynamics",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "program": "${workspaceFolder}/.vscode/debug_cli.py",
+      "console": "integratedTerminal",
+      "args": [
+    "--scenario", "ssp370",
+    "--nsamps", "1000",
+    "--seed", "1234",
+    "--pyear-start", "2020",
+    "--pyear-end", "2300",
+    "--pyear-step", "10",
+    "--baseyear", "2005",
+    "--location-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\shared_input_data\\gesla_relevant_points2.lst",
+    "--pipeline-id", "aaa",
+    "--climate-data-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\experiments\\261123_ssp370\\output-apptainer\\fair2-climate\\climate.nc",
+    "--rfmip", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\module_specific_input_data\\ebm3-sterodynamics\\ebm3_project_data\\rfmip-radiative-forcing-annual-means-v4-0-0.csv",
+    "--oceandynamics-params-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\module_specific_input_data\\ebm3-sterodynamics\\ebm3_project_data\\4xCO2_cummins_ebm3_cmip6.csv",
+    "--zosdir", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\module_specific_input_data\\ebm3-sterodynamics\\cmip6\\zos\\",
+    "--coef-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\module_specific_input_data\\ebm3-sterodynamics\\scmpy2LM_RCMIP_CMIP6calpm_n18_expcoefs.nc",
+    "--thermal-expansion-params-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\data\\module_specific_input_data\\ebm3-sterodynamics\\ebm3_project_data\\calibrated_constrained_parameters.csv",
+    "--output-gslr-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\experiments\\261123_ssp370\\output-apptainer\\ebm3-sterodynamics_local01\\gslr.nc",
+    "--output-lslr-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\experiments\\261123_ssp370\\output-apptainer\\ebm3-sterodynamics_local01\\lslr.nc",
+    "--output-lslr-quantile-file", "p:\\11212794-001-ipcc-ac7\\FACTS2\\experiments\\261123_ssp370\\output-apptainer\\ebm3-sterodynamics_local01\\lslr_quantile.nc"
+      ]
+    }
+  ]
+}
