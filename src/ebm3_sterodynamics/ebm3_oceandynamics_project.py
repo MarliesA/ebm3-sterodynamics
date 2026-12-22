@@ -2,6 +2,7 @@
 
 import time
 
+import click
 import numpy as np
 import xarray as xr
 
@@ -87,9 +88,24 @@ def project_oceandynamics(
     nmodels = coefficients.sizes["model"]
     rng = np.random.default_rng(seed)
     model_indices = rng.choice(nmodels, nsamps, replace=nsamps > nmodels)
-    patterns = coefficients.values.reshape(nmodels, 3, -1)[model_indices][
-        :, :, grid_indices
-    ]
+    model_patterns = coefficients.values.reshape(nmodels, 3, -1)[:, :, grid_indices]
+    patterns = model_patterns[model_indices].copy()
+    for location, grid_index in enumerate(grid_indices):
+        valid = np.isfinite(model_patterns[:, :, location]).all(axis=1)
+        if not valid.any():
+            click.echo(
+                f"Warning: location {ids[location]} has no valid ocean-dynamics "
+                "model coefficients at its nearest grid cell; output will be missing",
+                err=True,
+            )
+            continue
+        missing = ~valid[model_indices]
+        if missing.any():
+            location_rng = np.random.default_rng(
+                np.random.SeedSequence([seed, int(grid_index)])
+            )
+            replacements = location_rng.choice(np.flatnonzero(valid), size=missing.sum())
+            patterns[missing, :, location] = model_patterns[replacements, :, location]
     reference_years = np.arange(baseyear - 9, baseyear + 10)
     surface = climate.surface_temperature.isel(samples=slice(0, nsamps))
     deep = climate.deep_ocean_temperature.isel(samples=slice(0, nsamps))
@@ -136,6 +152,8 @@ def project_oceandynamics(
             "baseyear": baseyear,
         },
     )
-    return result, result.quantile(
+    quantiles = result.quantile(
         [0.01, 0.05, 0.17, 0.50, 0.83, 0.95, 0.99], dim="samples"
     )
+    quantiles.attrs = result.attrs.copy()
+    return result, quantiles

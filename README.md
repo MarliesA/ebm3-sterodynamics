@@ -78,9 +78,10 @@ Copy the trained coefficients into the input directory:
 cp ./data/output/oceandynamics_coefficients_2020_2299.nc ./data/input/
 ```
 
-Run the application in a container. Every top-level scenario group in the
-climate file is projected independently; no `--scenario` argument is needed.
-Each group must contain `surface_temperature(years, samples)` and
+Run the application in a container. The climate file must have exactly one
+top-level scenario group; files with multiple groups are rejected.
+No `--scenario` argument is needed. The group must contain
+`surface_temperature(years, samples)` and
 `deep_ocean_temperature(years, samples, layers)`, with two deep layers, the
 requested projection years, the base year, and the 19 years centred on it.
 The first `--nsamps` climate samples are used.
@@ -118,7 +119,11 @@ Applying coefficients outside their training interval is extrapolation. This
 differs from the original module, whose fitting period and model selection
 depended on the request. Model coefficients are sampled without replacement
 when the number of samples does not exceed the number of fitted models, and
-with replacement otherwise. A fixed seed and coefficient file reproduce the
+with replacement otherwise. At each location, if a selected model lacks valid
+coefficients, it is replaced by a model with valid coefficients at that grid
+cell, sampled with replacement. This can assign different models to the same
+sample at different locations. Locations without any valid models remain
+missing and generate a warning. A fixed seed and coefficient file reproduce the
 same model selection. Thermal expansion retains the existing parameter
 sampling convention, which assumes the climate samples and thermal parameters
 are aligned.
@@ -181,8 +186,8 @@ docker build -t ebm3-sterodynamics .
 ## Results
 This module writes a global SLR contribution projection NetCDF file. Optionally, it also writes projections of contribution to local relative sea level.
 
-Each output file contains a separate NetCDF group for each climate input group,
-even when there is only one. The global file contains thermal expansion; local
+Each output file is a plain NetCDF file with the scenario recorded as a global
+attribute. The global file contains thermal expansion; local
 files contain thermal expansion plus dynamic sea level, in millimetres. The
 quantile file contains the 1st, 5th, 17th, 50th, 83rd, 95th and 99th percentiles.
 No mean is subtracted across the requested locations: an arbitrary location

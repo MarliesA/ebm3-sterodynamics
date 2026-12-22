@@ -1,4 +1,4 @@
-"""Command-line entry point for grouped sterodynamic projections."""
+"""Command-line entry point for sterodynamic projections."""
 
 import os
 import tempfile
@@ -23,6 +23,11 @@ def climate_groups(path, nsamps, projection_years, baseyear):
         groups = list(root.groups)
     if not groups:
         raise ValueError("Climate file contains no scenario groups")
+    if len(groups) != 1:
+        raise ValueError(
+            "Climate file must contain exactly one scenario group; "
+            f"found {len(groups)}: {', '.join(groups)}"
+        )
     required_years = np.unique(
         np.r_[projection_years, baseyear, np.arange(baseyear - 9, baseyear + 10)]
     )
@@ -106,7 +111,7 @@ def main(
     output_lslr_file,
     output_lslr_quantile_file,
 ):
-    """Project every scenario group in a climate-step NetCDF file."""
+    """Project the single scenario group in a climate-step NetCDF file."""
     if pyear_start > pyear_end:
         raise click.UsageError("Projection start year must not exceed end year")
     local_requested = (
@@ -152,7 +157,7 @@ def main(
                 prefix=f".{path.name}.", suffix=".nc", dir=path.parent, delete=False
             ) as file:
                 staged.append(Path(file.name))
-        for i, group in enumerate(groups):
+        for group in groups:
             with xr.open_dataset(
                 climate_data_file, group=group, engine="netcdf4"
             ) as climate:
@@ -186,8 +191,7 @@ def main(
                 for ds, path in zip(outputs, staged):
                     ds.to_netcdf(
                         path,
-                        mode="w" if i == 0 else "a",
-                        group=group,
+                        mode="w",
                         engine="netcdf4",
                         encoding={"sea_level_change": {"zlib": True, "complevel": 4}},
                     )

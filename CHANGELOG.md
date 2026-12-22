@@ -13,12 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Split ocean-dynamics calibration from projection. Training defaults to 2020–2299 with a 2010 reference year; projection no longer fits models on the fly.
-- Process every scenario group in the climate file independently, rather than selecting one with `--scenario`.
+- Use the climate file's single scenario group rather than selecting one with `--scenario`; reject files containing multiple groups. Projection outputs are plain NetCDF files with a scenario attribute.
 - Default the projection base year to 2010 and warn when another year is used.
 - Require both local output paths, a location file and an ocean-dynamics coefficient file when requesting local projections.
 
 ### Fixed
 - Fixed seeded ocean-dynamics model sampling when the sample count does not exceed the number of models.
+- Resample missing ocean-dynamics patterns from models with valid coefficients at each location; warn when no model is valid.
 - Removed the incorrect mean subtraction across requested locations, which also mixed metres and millimetres.
 - Fixed container installation permissions for the non-root user.
 
